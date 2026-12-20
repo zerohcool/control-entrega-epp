@@ -1,14 +1,33 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useApp } from '../context/AppContext';
+import { dbService } from '../services/dbService';
 
 export const WorkerProfile: React.FC = () => {
   const { user, selectedWorkerId, navigate, deliveries, workers, setAlert } = useApp();
   const [searchHistoryQuery, setSearchHistoryQuery] = useState('');
+  const [signaturesMap, setSignaturesMap] = useState<Record<string, string>>({});
   
   // New Filters State
   const [filterStartDate, setFilterStartDate] = useState('');
   const [filterEndDate, setFilterEndDate] = useState('');
   const [filterStatus, setFilterStatus] = useState('Todos');
+
+  // Load digital signatures strictly on-demand for this worker only (minimizes Supabase egress)
+  useEffect(() => {
+    let cancelled = false;
+    if (!selectedWorkerId) {
+      setSignaturesMap({});
+      return;
+    }
+    dbService.getWorkerDeliverySignatures(selectedWorkerId).then(map => {
+      if (!cancelled) {
+        setSignaturesMap(map);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedWorkerId, deliveries.length]);
 
   // Fetch the current worker
   const worker = workers.find(w => w.id === selectedWorkerId);
@@ -344,9 +363,9 @@ export const WorkerProfile: React.FC = () => {
                             </span>
                           </td>
                           <td className="py-2 px-4 text-center">
-                            {d.signature ? (
+                            {(d.signature || signaturesMap[d.id]) ? (
                               <img
-                                src={d.signature}
+                                src={d.signature || signaturesMap[d.id]}
                                 className="h-8 max-w-[100px] object-contain border border-outline-variant/30 rounded bg-white p-0.5 mx-auto"
                                 alt="Firma Colaborador"
                               />
@@ -399,10 +418,10 @@ export const WorkerProfile: React.FC = () => {
                         <span className="text-xs text-on-surface-variant">Cantidad: <strong className="font-mono-data text-on-surface text-sm">{d.quantity}</strong></span>
                         {d.notes && <span className="text-[10px] text-on-surface-variant truncate max-w-[150px]" title={d.notes}>Nota: {d.notes}</span>}
                       </div>
-                      {d.signature && (
+                      {(d.signature || signaturesMap[d.id]) && (
                         <div className="border-t border-outline-variant/20 pt-2 flex flex-col gap-1">
                           <span className="text-[9px] text-on-surface-variant font-bold uppercase">Firma digital:</span>
-                          <img src={d.signature} className="h-10 w-auto max-w-[120px] object-contain border border-outline-variant/30 rounded bg-white p-0.5" alt="Firma Trabajador" />
+                          <img src={d.signature || signaturesMap[d.id]} className="h-10 w-auto max-w-[120px] object-contain border border-outline-variant/30 rounded bg-white p-0.5" alt="Firma Trabajador" />
                         </div>
                       )}
                     </div>

@@ -103,13 +103,31 @@ export const NavBar: React.FC = () => {
     setIsSignatureEmpty(true);
   };
 
+  const exportCompactSignature = (sourceCanvas: HTMLCanvasElement): string => {
+    const outCanvas = document.createElement('canvas');
+    outCanvas.width = 360;
+    outCanvas.height = 120;
+    const outCtx = outCanvas.getContext('2d');
+    if (outCtx) {
+      outCtx.fillStyle = '#ffffff';
+      outCtx.fillRect(0, 0, outCanvas.width, outCanvas.height);
+      outCtx.drawImage(sourceCanvas, 0, 0, outCanvas.width, outCanvas.height);
+      const webp = outCanvas.toDataURL('image/webp', 0.72);
+      if (webp.startsWith('data:image/webp')) {
+        return webp;
+      }
+      return outCanvas.toDataURL('image/png');
+    }
+    return sourceCanvas.toDataURL('image/png');
+  };
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (isSignatureEmpty || !canvasRef.current) {
       setAlert('La firma del trabajador es obligatoria para finalizar y confirmar la entrega.', 'error');
       return;
     }
-    const signature = canvasRef.current.toDataURL('image/png');
+    const signature = exportCompactSignature(canvasRef.current);
     const success = submitCartRequest(notes, signature);
     if (success) {
       setIsCartOpen(false);

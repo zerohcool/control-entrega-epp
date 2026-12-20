@@ -314,6 +314,9 @@ const DEFAULT_ADMINS: AdminUser[] = [
   }
 ];
 
+const DELIVERY_LIGHT_COLUMNS = 'id, worker_id, epp_id, quantity, status, delivered_at, notes, request_number, created_at';
+const REPLENISHMENT_LIGHT_COLUMNS = 'id, epp_id, supplier_id, quantity, created_at';
+
 class DBService {
   private seedingPromise: Promise<void> | null = null;
   private hasCheckedSeed = false;
@@ -358,8 +361,20 @@ class DBService {
     await this.seedIfEmpty();
     const { data, error } = await supabase.from('epp_items').select('*').order('name');
     if (error) {
-      console.error(error);
-      return [];
+      console.error('Error al obtener productos EPP:', error);
+      throw error;
+    }
+    return data || [];
+  }
+
+  // Ultra-lightweight stock-only query (excludes Base64 image_url and descriptions to minimize Supabase egress)
+  async getEPPItemStocks(): Promise<Array<Pick<EPPItem, 'id' | 'stock' | 'min_stock' | 'max_stock' | 'price'>>> {
+    const { data, error } = await supabase
+      .from('epp_items')
+      .select('id, stock, min_stock, max_stock, price');
+    if (error) {
+      console.error('Error al obtener stock de EPP:', error);
+      throw error;
     }
     return data || [];
   }
@@ -376,7 +391,7 @@ class DBService {
       console.error(error);
       return null;
     }
-    return data;
+    return data as EPPItem;
   }
 
   async updateEPPItem(item: EPPItem): Promise<void> {
@@ -384,15 +399,15 @@ class DBService {
     if (error) console.error(error);
   }
 
-  async addEPPItemStockBySku(sku: string, quantity: number): Promise<EPPItem | null> {
-    const { data: item, error } = await supabase.from('epp_items').select('*').eq('sku', sku).single();
+  async addEPPItemStockBySku(sku: string, quantity: number): Promise<Pick<EPPItem, 'id' | 'sku' | 'name' | 'stock'> | null> {
+    const { data: item, error } = await supabase.from('epp_items').select('id, sku, name, stock').eq('sku', sku).single();
     if (error || !item) return null;
     const newStock = item.stock + quantity;
     const { data: updatedItem, error: updateErr } = await supabase
       .from('epp_items')
       .update({ stock: newStock })
       .eq('id', item.id)
-      .select()
+      .select('id, sku, name, stock')
       .single();
     if (updateErr) return null;
     return updatedItem;
@@ -403,8 +418,8 @@ class DBService {
     await this.seedIfEmpty();
     const { data, error } = await supabase.from('workers').select('*').order('last_name');
     if (error) {
-      console.error(error);
-      return [];
+      console.error('Error al obtener colaboradores:', error);
+      throw error;
     }
     return data || [];
   }
@@ -428,7 +443,7 @@ class DBService {
       console.error(error);
       return null;
     }
-    return data;
+    return data as Worker;
   }
 
   async updateWorker(worker: Worker): Promise<void> {
@@ -446,8 +461,8 @@ class DBService {
     await this.seedIfEmpty();
     const { data, error } = await supabase.from('suppliers').select('*').order('name');
     if (error) {
-      console.error(error);
-      return [];
+      console.error('Error al obtener proveedores:', error);
+      throw error;
     }
     return data || [];
   }
@@ -458,7 +473,7 @@ class DBService {
       console.error(error);
       return null;
     }
-    return data;
+    return data as Supplier;
   }
 
   async updateSupplier(supplier: Supplier): Promise<void> {
@@ -471,8 +486,8 @@ class DBService {
     await this.seedIfEmpty();
     const { data, error } = await supabase.from('admins').select('*').order('username');
     if (error) {
-      console.error(error);
-      return [];
+      console.error('Error al obtener administradores:', error);
+      throw error;
     }
     return data || [];
   }
@@ -483,7 +498,7 @@ class DBService {
       console.error(error);
       return null;
     }
-    return data;
+    return data as AdminUser;
   }
 
   async updateAdmin(admin: AdminUser): Promise<void> {
@@ -512,86 +527,193 @@ class DBService {
   // --- STOCK REPLENISHMENTS ---
   async getStockReplenishments(): Promise<StockReplenishment[]> {
     await this.seedIfEmpty();
-    const { data, error } = await supabase.from('stock_replenishments').select('*');
+    const { data, error } = await supabase
+      .from('stock_replenishments')
+      .select(REPLENISHMENT_LIGHT_COLUMNS)
+      .order('created_at', { ascending: false })
+      .limit(1000);
     if (error) {
-      console.error(error);
-      return [];
+      console.error('Error al obtener reposiciones:', error);
+      throw error;
     }
-    return data || [];
+    return (data || []) as unknown as StockReplenishment[];
+  }
+
+  // Hydrate replenishments in memory using already-loaded eppItems and suppliers (zero Base64 image duplication)
+  hydrateReplenishments(
+    replenishments: StockReplenishment[],
+    eppItems: EPPItem[],
+    suppliers: Supplier[]
+  ): StockReplenishmentWithDetails[] {
+    const eppMap = new Map(eppItems.map(item => [item.id, item]));
+    const supplierMap = new Map(suppliers.map(s => [s.id, s]));
+    return replenishments.map(r => ({
+      ...r,
+      epp_item: eppMap.get(r.epp_id),
+      supplier: supplierMap.get(r.supplier_id)
+    }));
   }
 
   async getStockReplenishmentsWithDetails(): Promise<StockReplenishmentWithDetails[]> {
     const { data, error } = await supabase
       .from('stock_replenishments')
       .select(`
-        *,
-        epp_item:epp_items(*),
-        supplier:suppliers(*)
+        ${REPLENISHMENT_LIGHT_COLUMNS},
+        epp_item:epp_items(id, sku, name, category, stock, min_stock, max_stock, price),
+        supplier:suppliers(id, name, rut, contact, email, phone)
       `)
-      .order('created_at', { ascending: false });
+      .order('created_at', { ascending: false })
+      .limit(1000);
     if (error) {
-      console.error(error);
-      return [];
+      console.error('Error al obtener reposiciones con detalles:', error);
+      throw error;
     }
     return (data || []) as unknown as StockReplenishmentWithDetails[];
   }
 
   async createStockReplenishment(replenishmentData: Omit<StockReplenishment, 'id' | 'created_at'>): Promise<StockReplenishment | null> {
     // Inserts the row. Trigger trg_on_stock_replenishment automatically increases the stock in database!
-    const { data, error } = await supabase.from('stock_replenishments').insert(replenishmentData).select().single();
+    const { data, error } = await supabase
+      .from('stock_replenishments')
+      .insert(replenishmentData)
+      .select(REPLENISHMENT_LIGHT_COLUMNS)
+      .single();
     if (error) {
       console.error(error);
       return null;
     }
-    return data;
+    return data as unknown as StockReplenishment;
   }
 
   // --- DELIVERIES ---
+  // Ultra-lightweight delivery fetch: excludes Base64 `signature` and avoids joining `epp_items(*)` Base64 images.
+  // Always guarantees ALL `Pendiente` requests are included even if total rows exceed 1000.
   async getDeliveries(): Promise<Delivery[]> {
     await this.seedIfEmpty();
-    const { data, error } = await supabase.from('deliveries').select('*');
-    if (error) {
-      console.error(error);
-      return [];
+    const [pendingRes, recentRes] = await Promise.all([
+      supabase
+        .from('deliveries')
+        .select(DELIVERY_LIGHT_COLUMNS)
+        .eq('status', 'Pendiente')
+        .order('created_at', { ascending: false }),
+      supabase
+        .from('deliveries')
+        .select(DELIVERY_LIGHT_COLUMNS)
+        .order('created_at', { ascending: false })
+        .limit(1000)
+    ]);
+
+    if (pendingRes.error) {
+      console.error('Error al obtener solicitudes pendientes:', pendingRes.error);
+      throw pendingRes.error;
     }
-    return data || [];
+    if (recentRes.error) {
+      console.error('Error al obtener entregas recientes:', recentRes.error);
+      throw recentRes.error;
+    }
+
+    const mergedMap = new Map<string, Delivery>();
+    ((pendingRes.data || []) as unknown as Delivery[]).forEach(d => mergedMap.set(d.id, d));
+    ((recentRes.data || []) as unknown as Delivery[]).forEach(d => {
+      if (!mergedMap.has(d.id)) {
+        mergedMap.set(d.id, d);
+      }
+    });
+
+    return Array.from(mergedMap.values()).sort(
+      (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+    );
+  }
+
+  // Hydrate deliveries in memory using already-loaded workers and eppItems (cuts Supabase egress by >95%)
+  hydrateDeliveries(
+    deliveries: Delivery[],
+    workers: Worker[],
+    eppItems: EPPItem[]
+  ): DeliveryWithDetails[] {
+    const workerMap = new Map(workers.map(w => [w.id, w]));
+    const eppMap = new Map(eppItems.map(item => [item.id, item]));
+    return deliveries.map(d => ({
+      ...d,
+      worker: workerMap.get(d.worker_id),
+      epp_item: eppMap.get(d.epp_id)
+    }));
+  }
+
+  // On-demand signatures for a single worker profile (avoids loading all signatures globally)
+  async getWorkerDeliverySignatures(workerId: string): Promise<Record<string, string>> {
+    const { data, error } = await supabase
+      .from('deliveries')
+      .select('id, signature')
+      .eq('worker_id', workerId)
+      .not('signature', 'is', null);
+    if (error) {
+      console.error('Error al obtener firmas del trabajador:', error);
+      return {};
+    }
+    const map: Record<string, string> = {};
+    (data || []).forEach(row => {
+      if (row.signature) {
+        map[row.id] = row.signature;
+      }
+    });
+    return map;
   }
 
   async getDeliveriesWithDetails(): Promise<DeliveryWithDetails[]> {
     const { data, error } = await supabase
       .from('deliveries')
       .select(`
-        *,
-        worker:workers(*),
-        epp_item:epp_items(*)
+        ${DELIVERY_LIGHT_COLUMNS},
+        worker:workers(id, rut, first_name, last_name, email, phone, cargo, department, status),
+        epp_item:epp_items(id, sku, name, category, stock, min_stock, max_stock, price)
       `)
-      .order('created_at', { ascending: false });
+      .order('created_at', { ascending: false })
+      .limit(1000);
     if (error) {
-      console.error(error);
-      return [];
+      console.error('Error al obtener entregas con detalles:', error);
+      throw error;
     }
     return (data || []) as unknown as DeliveryWithDetails[];
   }
 
   async generateNextRequestNumber(): Promise<string> {
-    const { data, error } = await supabase.from('deliveries').select('request_number');
-    if (error || !data) return 'SOL-0001';
-    const uniqueNums = Array.from(new Set(data.map(d => d.request_number).filter(Boolean)));
-    const nextNum = uniqueNums.length + 1;
-    return `SOL-${nextNum.toString().padStart(4, '0')}`;
+    const { data, error } = await supabase
+      .from('deliveries')
+      .select('request_number')
+      .order('created_at', { ascending: false })
+      .limit(50);
+    if (error || !data || data.length === 0) return 'SOL-0001';
+    let maxNum = 0;
+    for (const row of data) {
+      const match = row.request_number?.match(/(\d+)/);
+      if (match) {
+        const parsed = parseInt(match[1], 10);
+        if (parsed > maxNum) maxNum = parsed;
+      }
+    }
+    return `SOL-${(maxNum + 1).toString().padStart(4, '0')}`;
   }
 
   async createDelivery(deliveryData: Omit<Delivery, 'id' | 'created_at'>): Promise<Delivery | null> {
-    const { data, error } = await supabase.from('deliveries').insert(deliveryData).select().single();
+    const { data, error } = await supabase
+      .from('deliveries')
+      .insert(deliveryData)
+      .select(DELIVERY_LIGHT_COLUMNS)
+      .single();
     if (error) {
       console.error(error);
       return null;
     }
-    return data;
+    return data as unknown as Delivery;
   }
 
   async approveDelivery(id: string): Promise<boolean> {
-    const { data: delivery, error: fetchErr } = await supabase.from('deliveries').select('*').eq('id', id).single();
+    const { data: delivery, error: fetchErr } = await supabase
+      .from('deliveries')
+      .select('id, epp_id, quantity, status')
+      .eq('id', id)
+      .single();
     if (fetchErr || !delivery) return false;
     
     // Check stock
@@ -623,7 +745,7 @@ class DBService {
     for (const id of ids) {
       const { data: delivery, error: fetchErr } = await supabase
         .from('deliveries')
-        .select('*, epp_items(name, stock)')
+        .select('id, epp_id, quantity, status')
         .eq('id', id)
         .single();
 
@@ -640,7 +762,7 @@ class DBService {
         .eq('id', delivery.epp_id)
         .single();
 
-      const itemName = epp?.name || delivery.epp_items?.name || 'EPP';
+      const itemName = epp?.name || 'EPP';
 
       if (eppErr || !epp || epp.stock < delivery.quantity) {
         failedCount++;
@@ -778,9 +900,10 @@ class DBService {
     let query = supabase
       .from('deliveries')
       .select(`
-        *,
-        worker:workers(*),
-        epp_item:epp_items(*)
+        ${DELIVERY_LIGHT_COLUMNS},
+        signature,
+        worker:workers(id, rut, first_name, last_name, email, phone, cargo, department, status),
+        epp_item:epp_items(id, sku, name, category)
       `);
 
     let dbStatus = '';

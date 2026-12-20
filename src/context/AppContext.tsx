@@ -1,6 +1,6 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
 import { dbService } from '../services/dbService';
-import type { EPPItem, Worker, DeliveryWithDetails, Supplier, StockReplenishment, HistoryLog, AdminUser } from '../models/types';
+import type { EPPItem, Worker, Delivery, DeliveryWithDetails, Supplier, StockReplenishment, HistoryLog, AdminUser } from '../models/types';
 
 export type ViewType = 'login' | 'worker-profile' | 'catalog' | 'worker-search' | 'admin-dashboard' | 'reports';
 
@@ -50,7 +50,7 @@ interface AppContextType {
   clearCart: () => void;
   submitCartRequest: (notes?: string, signature?: string) => boolean;
   setAlert: (message: string, type: 'success' | 'error' | 'warning', duration?: number) => void;
-  refreshData: () => Promise<void>;
+  refreshData: (options?: { scope?: 'all' | 'auth' | 'dynamic' | 'catalog' | 'people' | 'admins'; force?: boolean }) => Promise<void>;
   approveRequest: (deliveryId: string) => void;
   approveMultipleRequests: (deliveryIds: string[]) => Promise<{
     approvedCount: number;
@@ -135,35 +135,240 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [historyLogs, setHistoryLogs] = useState<HistoryLog[]>([]);
   const [admins, setAdmins] = useState<AdminUser[]>([]);
 
-  // Load initial data from Supabase
-  const refreshData = async () => {
-    try {
-      const [workersList, eppItemsList, deliveriesList, suppliersList, replenishmentsList, adminsList] = await Promise.all([
-        dbService.getWorkers(),
-        dbService.getEPPItems(),
-        dbService.getDeliveriesWithDetails(),
-        dbService.getSuppliers(),
-        dbService.getStockReplenishmentsWithDetails(),
-        dbService.getAdmins()
-      ]);
+  // Cache & concurrency refs to avoid duplicate traffic, race conditions, and Base64 re-downloads
+  const workersRef = useRef<Worker[]>([]);
+  const eppItemsRef = useRef<EPPItem[]>([]);
+  const suppliersRef = useRef<Supplier[]>([]);
+  const rawDeliveriesRef = useRef<Delivery[]>([]);
+  const rawReplenishmentsRef = useRef<StockReplenishment[]>([]);
+  const lastStaticLoadRef = useRef<number>(0);
+  const lastAuthLoadRef = useRef<number>(0);
+  const lastDynamicLoadRef = useRef<number>(0);
+  const refreshSeqRef = useRef<number>(0);
+  const inFlightInitialRef = useRef<Promise<void> | null>(null);
+  const inFlightAuthRef = useRef<Promise<void> | null>(null);
 
-      // Calculate history logs in memory on the client side to avoid duplicate network queries
-      const historyLogsList = dbService.calculateHistoryLogsLocal(deliveriesList, replenishmentsList);
+  const STATIC_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes for heavy catalog/reference tables
+  const DYNAMIC_COOLDOWN_MS = 1500; // Dedup rapid navigation clicks
 
-      setWorkers(workersList);
-      setEppItems(eppItemsList);
-      setDeliveries(deliveriesList);
-      setSuppliers(suppliersList);
-      setHistoryLogs(historyLogsList);
-      setAdmins(adminsList);
-    } catch (err) {
-      console.error('Error al recargar datos de Supabase:', err);
+  // Load data from Supabase with scoped fetching, TTL cache, race protection, and non-destructive error handling
+  const refreshData = async (options?: { scope?: 'all' | 'auth' | 'dynamic' | 'catalog' | 'people' | 'admins'; force?: boolean }) => {
+    const scope = options?.scope ?? 'all';
+    const force = options?.force ?? (scope === 'all');
+    const now = Date.now();
+
+    // Prevent redundant rapid dynamic refreshes (e.g. submit + immediate navigate)
+    if (!force && scope === 'dynamic' && now - lastDynamicLoadRef.current < DYNAMIC_COOLDOWN_MS && lastStaticLoadRef.current > 0) {
+      return;
     }
+
+    const needsStaticBootstrap = lastStaticLoadRef.current === 0 || (now - lastStaticLoadRef.current > STATIC_CACHE_TTL_MS);
+    const effectiveScope = (scope === 'dynamic' && needsStaticBootstrap) ? 'all' : scope;
+
+    // Coalesce duplicate auth/initial loads (e.g. React StrictMode double mount)
+    if (effectiveScope === 'auth') {
+      if (!force && lastAuthLoadRef.current > 0 && now - lastAuthLoadRef.current < STATIC_CACHE_TTL_MS) {
+        return;
+      }
+      if (inFlightAuthRef.current) {
+        return inFlightAuthRef.current;
+      }
+    }
+    if (effectiveScope === 'all' && lastStaticLoadRef.current === 0 && inFlightInitialRef.current) {
+      return inFlightInitialRef.current;
+    }
+
+    const seq = ++refreshSeqRef.current;
+
+    const run = (async () => {
+      try {
+        if (effectiveScope === 'auth') {
+          // Login screen only needs workers (RUT autocomplete) and admins (credentials check) - 0 KB of images/deliveries
+          const [workersList, adminsList] = await Promise.all([
+            dbService.getWorkers(),
+            dbService.getAdmins()
+          ]);
+
+          if (seq !== refreshSeqRef.current) return;
+
+          workersRef.current = workersList;
+          lastAuthLoadRef.current = Date.now();
+          setWorkers(workersList);
+          setAdmins(adminsList);
+          return;
+        }
+
+        if (effectiveScope === 'all') {
+          const authFresh = lastAuthLoadRef.current > 0 && (Date.now() - lastAuthLoadRef.current < STATIC_CACHE_TTL_MS) && workersRef.current.length > 0;
+          const [workersList, eppItemsList, rawDeliveries, suppliersList, rawReplenishments, adminsList] = await Promise.all([
+            authFresh ? Promise.resolve(workersRef.current) : dbService.getWorkers(),
+            dbService.getEPPItems(),
+            dbService.getDeliveries(),
+            dbService.getSuppliers(),
+            dbService.getStockReplenishments(),
+            authFresh ? Promise.resolve(null) : dbService.getAdmins()
+          ]);
+
+          if (seq !== refreshSeqRef.current) return;
+
+          workersRef.current = workersList;
+          eppItemsRef.current = eppItemsList;
+          suppliersRef.current = suppliersList;
+          rawDeliveriesRef.current = rawDeliveries;
+          rawReplenishmentsRef.current = rawReplenishments;
+          lastStaticLoadRef.current = Date.now();
+          lastAuthLoadRef.current = Date.now();
+          lastDynamicLoadRef.current = Date.now();
+
+          const hydratedDeliveries = dbService.hydrateDeliveries(rawDeliveries, workersList, eppItemsList);
+          const hydratedReplenishments = dbService.hydrateReplenishments(rawReplenishments, eppItemsList, suppliersList);
+          const historyLogsList = dbService.calculateHistoryLogsLocal(hydratedDeliveries, hydratedReplenishments);
+
+          setWorkers(workersList);
+          setEppItems(eppItemsList);
+          setDeliveries(hydratedDeliveries);
+          setSuppliers(suppliersList);
+          setHistoryLogs(historyLogsList);
+          if (adminsList) setAdmins(adminsList);
+          return;
+        }
+
+        if (effectiveScope === 'dynamic') {
+          // Ultra-lightweight refresh: NO Base64 signatures, NO Base64 product images, NO workers/suppliers/admins re-download
+          const [rawDeliveries, rawReplenishments, stockUpdates] = await Promise.all([
+            dbService.getDeliveries(),
+            dbService.getStockReplenishments(),
+            dbService.getEPPItemStocks()
+          ]);
+
+          if (seq !== refreshSeqRef.current) return;
+
+          // Merge fresh stock numbers into cached eppItems
+          const stockMap = new Map(stockUpdates.map(s => [s.id, s]));
+          let nextEppItems = eppItemsRef.current.map(item => {
+            const fresh = stockMap.get(item.id);
+            return fresh
+              ? { ...item, stock: fresh.stock, min_stock: fresh.min_stock, max_stock: fresh.max_stock, price: fresh.price }
+              : item;
+          });
+
+          // Auto-sync missing reference entities if another user created a new worker, product, or supplier
+          const knownWorkerIds = new Set(workersRef.current.map(w => w.id));
+          const knownEppIds = new Set(nextEppItems.map(i => i.id));
+          const knownSupplierIds = new Set(suppliersRef.current.map(s => s.id));
+
+          const hasUnknownWorker = rawDeliveries.some(d => !knownWorkerIds.has(d.worker_id));
+          const hasUnknownEpp =
+            rawDeliveries.some(d => !knownEppIds.has(d.epp_id)) ||
+            rawReplenishments.some(r => !knownEppIds.has(r.epp_id)) ||
+            stockUpdates.length !== nextEppItems.length;
+          const hasUnknownSupplier = rawReplenishments.some(r => !knownSupplierIds.has(r.supplier_id));
+
+          let nextWorkers = workersRef.current;
+          let nextSuppliers = suppliersRef.current;
+
+          if (hasUnknownWorker || hasUnknownEpp || hasUnknownSupplier) {
+            const [freshWorkers, freshEpps, freshSuppliers] = await Promise.all([
+              hasUnknownWorker ? dbService.getWorkers() : Promise.resolve(null),
+              hasUnknownEpp ? dbService.getEPPItems() : Promise.resolve(null),
+              hasUnknownSupplier ? dbService.getSuppliers() : Promise.resolve(null)
+            ]);
+            if (seq !== refreshSeqRef.current) return;
+            if (freshWorkers) {
+              nextWorkers = freshWorkers;
+              workersRef.current = freshWorkers;
+              setWorkers(freshWorkers);
+            }
+            if (freshEpps) {
+              nextEppItems = freshEpps;
+            }
+            if (freshSuppliers) {
+              nextSuppliers = freshSuppliers;
+              suppliersRef.current = freshSuppliers;
+              setSuppliers(freshSuppliers);
+            }
+          }
+
+          eppItemsRef.current = nextEppItems;
+          rawDeliveriesRef.current = rawDeliveries;
+          rawReplenishmentsRef.current = rawReplenishments;
+          lastDynamicLoadRef.current = Date.now();
+
+          const hydratedDeliveries = dbService.hydrateDeliveries(rawDeliveries, nextWorkers, nextEppItems);
+          const hydratedReplenishments = dbService.hydrateReplenishments(rawReplenishments, nextEppItems, nextSuppliers);
+          const historyLogsList = dbService.calculateHistoryLogsLocal(hydratedDeliveries, hydratedReplenishments);
+
+          setEppItems(nextEppItems);
+          setDeliveries(hydratedDeliveries);
+          setHistoryLogs(historyLogsList);
+          return;
+        }
+
+        if (effectiveScope === 'catalog') {
+          const eppItemsList = await dbService.getEPPItems();
+          if (seq !== refreshSeqRef.current) return;
+          eppItemsRef.current = eppItemsList;
+          const hydratedDeliveries = dbService.hydrateDeliveries(rawDeliveriesRef.current, workersRef.current, eppItemsList);
+          const hydratedReplenishments = dbService.hydrateReplenishments(rawReplenishmentsRef.current, eppItemsList, suppliersRef.current);
+          setEppItems(eppItemsList);
+          setDeliveries(hydratedDeliveries);
+          setHistoryLogs(dbService.calculateHistoryLogsLocal(hydratedDeliveries, hydratedReplenishments));
+          return;
+        }
+
+        if (effectiveScope === 'people') {
+          const [workersList, suppliersList] = await Promise.all([
+            dbService.getWorkers(),
+            dbService.getSuppliers()
+          ]);
+          if (seq !== refreshSeqRef.current) return;
+          workersRef.current = workersList;
+          suppliersRef.current = suppliersList;
+          const hydratedDeliveries = dbService.hydrateDeliveries(rawDeliveriesRef.current, workersList, eppItemsRef.current);
+          const hydratedReplenishments = dbService.hydrateReplenishments(rawReplenishmentsRef.current, eppItemsRef.current, suppliersList);
+          setWorkers(workersList);
+          setSuppliers(suppliersList);
+          setDeliveries(hydratedDeliveries);
+          setHistoryLogs(dbService.calculateHistoryLogsLocal(hydratedDeliveries, hydratedReplenishments));
+          return;
+        }
+
+        if (effectiveScope === 'admins') {
+          const adminsList = await dbService.getAdmins();
+          if (seq !== refreshSeqRef.current) return;
+          setAdmins(adminsList);
+        }
+      } catch (err) {
+        console.error('Error al recargar datos de Supabase (se mantienen los datos actuales):', err);
+      }
+    })();
+
+    if (effectiveScope === 'auth') {
+      inFlightAuthRef.current = run;
+      run.finally(() => {
+        if (inFlightAuthRef.current === run) {
+          inFlightAuthRef.current = null;
+        }
+      });
+    } else if (effectiveScope === 'all' && lastStaticLoadRef.current === 0) {
+      inFlightInitialRef.current = run;
+      run.finally(() => {
+        if (inFlightInitialRef.current === run) {
+          inFlightInitialRef.current = null;
+        }
+      });
+    }
+
+    return run;
   };
 
   useEffect(() => {
-    refreshData();
-  }, []);
+    if (user) {
+      refreshData({ scope: lastStaticLoadRef.current === 0 ? 'all' : 'dynamic', force: true });
+    } else {
+      refreshData({ scope: 'auth', force: false });
+    }
+  }, [user]);
 
   useEffect(() => {
     try {
@@ -343,8 +548,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setReportsTab(targetReportsTab);
     }
     setIsMobileMenuOpen(false); // Close menu on navigation
-    // Automatically re-fetch database on every section change
-    refreshData();
+    // Lightweight DB sync on section change (avoids re-downloading images/signatures)
+    refreshData({ scope: 'dynamic' });
   };
 
   const addToCart = (item: EPPItem, quantity: number) => {
@@ -420,7 +625,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ));
 
           clearCart();
-          await refreshData();
+          await refreshData({ scope: 'dynamic', force: true });
           setIsSubmittingRequest(false);
 
           if (user?.role === 'admin') {
@@ -446,7 +651,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const approveRequest = async (deliveryId: string) => {
     const success = await dbService.approveDelivery(deliveryId);
     if (success) {
-      await refreshData();
+      await refreshData({ scope: 'dynamic', force: true });
       setAlert('Solicitud aprobada y stock actualizado', 'success');
     } else {
       setAlert('Error al aprobar: Stock insuficiente', 'error');
@@ -455,7 +660,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const approveMultipleRequests = async (deliveryIds: string[]) => {
     const result = await dbService.approveMultipleDeliveries(deliveryIds);
-    await refreshData();
+    await refreshData({ scope: 'dynamic', force: true });
     if (result.approvedCount > 0 && result.failedCount === 0) {
       setAlert(`Aprobación masiva exitosa: ${result.approvedCount} solicitudes fueron aprobadas y el stock fue actualizado.`, 'success', 5000);
     } else if (result.approvedCount > 0 && result.failedCount > 0) {
@@ -469,7 +674,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const rejectRequest = async (deliveryId: string) => {
     const success = await dbService.rejectDelivery(deliveryId);
     if (success) {
-      await refreshData();
+      await refreshData({ scope: 'dynamic', force: true });
       setAlert('Solicitud rechazada', 'warning');
     }
   };
@@ -478,7 +683,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // Keep quickAddStock signature synchronous. We invoke asynchronous operation in background
     dbService.addEPPItemStockBySku(sku, quantity).then((item) => {
       if (item) {
-        refreshData();
+        refreshData({ scope: 'dynamic', force: true });
         setAlert(`Stock incrementado para ${item.name} (+${quantity})`, 'success');
       } else {
         setAlert(`No se encontró ningún artículo con SKU "${sku}"`, 'error');
@@ -493,7 +698,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const registerWorker = async (workerData: Omit<Worker, 'id' | 'created_at' | 'status'>) => {
     const res = await dbService.createWorker(workerData);
     if (res) {
-      await refreshData();
+      await refreshData({ scope: 'people', force: true });
       setAlert(`Trabajador ${workerData.first_name} ${workerData.last_name} registrado con éxito`, 'success');
     } else {
       setAlert('Error al registrar colaborador', 'error');
@@ -503,7 +708,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const registerSupplier = async (supplierData: Omit<Supplier, 'id' | 'created_at'>) => {
     const res = await dbService.createSupplier(supplierData);
     if (res) {
-      await refreshData();
+      await refreshData({ scope: 'people', force: true });
       setAlert(`Proveedor ${supplierData.name} registrado con éxito`, 'success');
     } else {
       setAlert('Error al registrar proveedor', 'error');
@@ -513,7 +718,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const registerStockReplenishment = async (replenishmentData: Omit<StockReplenishment, 'id' | 'created_at'>) => {
     const res = await dbService.createStockReplenishment(replenishmentData);
     if (res) {
-      await refreshData();
+      await refreshData({ scope: 'dynamic', force: true });
       const item = eppItems.find(i => i.id === replenishmentData.epp_id);
       setAlert(`Ingreso de stock registrado con éxito para ${item?.name || 'EPP'}`, 'success');
     } else {
@@ -523,7 +728,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const updateWorker = async (worker: Worker) => {
     await dbService.updateWorker(worker);
-    await refreshData();
+    await refreshData({ scope: 'people', force: true });
     setAlert(`Colaborador ${worker.first_name} ${worker.last_name} actualizado con éxito`, 'success');
   };
 
@@ -537,7 +742,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const success = await dbService.deleteWorker(id);
     if (success) {
-      await refreshData();
+      await refreshData({ scope: 'people', force: true });
       setAlert('Colaborador eliminado con éxito', 'success');
     } else {
       setAlert('Error al eliminar colaborador', 'error');
@@ -546,20 +751,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const updateSupplier = async (supplier: Supplier) => {
     await dbService.updateSupplier(supplier);
-    await refreshData();
+    await refreshData({ scope: 'people', force: true });
     setAlert(`Proveedor ${supplier.name} actualizado con éxito`, 'success');
   };
 
   const updateEPPItem = async (item: EPPItem) => {
     await dbService.updateEPPItem(item);
-    await refreshData();
+    await refreshData({ scope: 'catalog', force: true });
     setAlert(`Producto ${item.name} actualizado con éxito`, 'success');
   };
 
   const registerEPPItem = async (itemData: Omit<EPPItem, 'id' | 'created_at'>) => {
     const res = await dbService.createEPPItem(itemData);
     if (res) {
-      await refreshData();
+      await refreshData({ scope: 'catalog', force: true });
       setAlert(`Producto ${itemData.name} registrado con éxito`, 'success');
     } else {
       setAlert('Error al registrar producto', 'error');
@@ -569,7 +774,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const registerAdmin = async (adminData: Omit<AdminUser, 'id' | 'created_at'>) => {
     const res = await dbService.createAdmin(adminData);
     if (res) {
-      await refreshData();
+      await refreshData({ scope: 'admins', force: true });
       setAlert(`Administrador ${adminData.username} registrado con éxito`, 'success');
     } else {
       setAlert('Error al registrar administrador', 'error');
@@ -578,14 +783,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const updateAdmin = async (admin: AdminUser) => {
     await dbService.updateAdmin(admin);
-    await refreshData();
+    await refreshData({ scope: 'admins', force: true });
     setAlert(`Administrador ${admin.username} actualizado con éxito`, 'success');
   };
 
   const deleteAdmin = async (id: string) => {
     const success = await dbService.deleteAdmin(id);
     if (success) {
-      await refreshData();
+      await refreshData({ scope: 'admins', force: true });
       setAlert('Administrador eliminado con éxito', 'success');
     } else {
       setAlert('No se puede eliminar el único administrador del sistema', 'error');
@@ -601,7 +806,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     
     if (success) {
-      await refreshData();
+      await refreshData({ scope: 'dynamic', force: true });
       setAlert('Registro del historial eliminado con éxito', 'success');
     } else {
       setAlert('Error al eliminar el registro del historial', 'error');
